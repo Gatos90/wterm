@@ -41,6 +41,11 @@ export class WTerm {
   private _rowHeight = 0;
   private _onClickFocus: () => void;
   private _onScroll: () => void;
+  private _onWheel: (e: WheelEvent) => void;
+  private _scrollbarEl: HTMLDivElement | null = null;
+  private _scrollSpacer: HTMLDivElement | null = null;
+  private _scrollSpacerH = -1;
+  private _pinnedToBottom = true;
 
   onData: ((data: string) => void) | null;
   onTitle: ((title: string) => void) | null;
@@ -67,12 +72,48 @@ export class WTerm {
     this.element.classList.add("wterm");
     if (options.cursorBlink) this.element.classList.add("cursor-blink");
 
+    // Synthetic scrollbar: a slim strip whose native scrollbar represents
+    // the virtual buffer height. The screen itself never scrolls; scroll
+    // events repaint the fixed rows for the new position (like xterm's
+    // viewport model), so fast scrolling can never reveal blank space.
+    this._scrollbarEl = document.createElement("div");
+    this._scrollbarEl.className = "term-scrollbar";
+    this._scrollSpacer = document.createElement("div");
+    this._scrollSpacer.className = "term-scrollbar-spacer";
+    this._scrollbarEl.appendChild(this._scrollSpacer);
+    this.element.appendChild(this._scrollbarEl);
+
     this._onClickFocus = () => {
       const sel = window.getSelection();
       if (!sel || sel.isCollapsed) this.input?.focus();
     };
     this.element.addEventListener("click", this._onClickFocus);
-    this._onScroll = () => this._scheduleRender();
+
+    this._onScroll = () => {
+      this._pinnedToBottom = this._isScrolledToBottom();
+      // Skip the render debounce timer: scroll repaints want the very
+      // next frame for minimum visual latency.
+      if (this.rafId == null) {
+        this.rafId = requestAnimationFrame(() => {
+          this.rafId = null;
+          this._doRender();
+        });
+      }
+    };
+    this._onWheel = (e: WheelEvent) => {
+      const el = this._scrollbarEl;
+      if (!el || el.scrollHeight <= el.clientHeight) return;
+      const rh = this._rowHeight || 17;
+      const delta =
+        e.deltaMode === 1
+          ? e.deltaY * rh
+          : e.deltaMode === 2
+            ? e.deltaY * el.clientHeight
+            : e.deltaY;
+      const before = el.scrollTop;
+      el.scrollTop = before + delta;
+      if (el.scrollTop !== before || delta < 0) e.preventDefault();
+    };
   }
 
   async init(): Promise<this> {
@@ -97,10 +138,11 @@ export class WTerm {
       if (this._rowHeight > 0) this.renderer.rowHeight = this._rowHeight;
       this.renderer.setup(this.cols, this.rows);
 
-      // The scrollback window follows the viewport; scrolling must
-      // trigger a render so rows materialize for the new range.
-      this.element.addEventListener("scroll", this._onScroll, {
+      this._scrollbarEl?.addEventListener("scroll", this._onScroll, {
         passive: true,
+      });
+      this.element.addEventListener("wheel", this._onWheel, {
+        passive: false,
       });
 
       this.input = new InputHandler(
@@ -134,26 +176,64 @@ export class WTerm {
     return this;
   }
 
+  /**
+   * Virtual scroll position in pixels: 0..scrollbackCount*rowHeight.
+   * Backed by the synthetic scrollbar strip; the screen itself never
+   * scrolls — the renderer repaints the fixed rows for this position.
+   */
+  get scrollTop(): number {
+    return this._scrollbarEl?.scrollTop ?? 0;
+  }
+
+  set scrollTop(px: number) {
+    if (this._scrollbarEl) this._scrollbarEl.scrollTop = px;
+  }
+
+  /** Total virtual content height (scrollback + one viewport). */
+  get scrollHeight(): number {
+    return this._scrollbarEl?.scrollHeight ?? 0;
+  }
+
+  /** Height of the visible viewport in pixels. */
+  get viewportHeight(): number {
+    return this._scrollbarEl?.clientHeight ?? 0;
+  }
+
+  private _maxScrollTop(): number {
+    const el = this._scrollbarEl;
+    if (!el) return 0;
+    return Math.max(0, el.scrollHeight - el.clientHeight);
+  }
+
   private _isScrolledToBottom(): boolean {
-    const el = this.element;
-    return el.scrollHeight - el.scrollTop - el.clientHeight < 5;
+    const el = this._scrollbarEl;
+    if (!el) return true;
+    return this._maxScrollTop() - el.scrollTop < 5;
   }
 
   private _scrollToBottom(): void {
-    const el = this.element;
-    const maxScroll = el.scrollHeight - el.clientHeight;
-    if (maxScroll <= 0) {
-      el.scrollTop = 0;
-      return;
-    }
+    const el = this._scrollbarEl;
+    if (el) el.scrollTop = this._maxScrollTop();
+  }
+
+  /** Keep the synthetic scrollbar's virtual height in sync with history. */
+  private _syncScrollbar(): void {
+    if (!this._scrollbarEl || !this._scrollSpacer || !this.bridge) return;
     const rh = this._rowHeight || 17;
-    el.scrollTop = Math.floor(maxScroll / rh) * rh;
+    const sb = this.bridge.getScrollbackCount();
+    const h = sb * rh + this._scrollbarEl.clientHeight;
+    if (h !== this._scrollSpacerH) {
+      this._scrollSpacer.style.height = `${h}px`;
+      this._scrollSpacerH = h;
+    }
   }
 
   write(data: string | Uint8Array): void {
     if (!this.bridge) return;
     if (this.debug) this.debug.traceWrite(data);
-    this._shouldScrollToBottom = this._isScrolledToBottom();
+    // Bottom-pinning is tracked as state by the scroll handler instead of
+    // being derived from layout here — writes stay layout-read-free.
+    this._shouldScrollToBottom = this._pinnedToBottom;
     if (typeof data === "string") {
       this.bridge.writeString(data);
     } else {
@@ -164,7 +244,7 @@ export class WTerm {
 
   resize(cols: number, rows: number): void {
     if (!this.bridge) return;
-    this._shouldScrollToBottom = this._isScrolledToBottom();
+    this._shouldScrollToBottom = this._pinnedToBottom;
     this.cols = cols;
     this.rows = rows;
     this.bridge.resize(cols, rows);
@@ -212,7 +292,17 @@ export class WTerm {
       }
     }
 
-    this.renderer.render(this.bridge);
+    this._syncScrollbar();
+    if (this._shouldScrollToBottom) {
+      this._shouldScrollToBottom = false;
+      this._scrollToBottom();
+      this._pinnedToBottom = true;
+    }
+
+    this.renderer.render(
+      this.bridge,
+      this._pinnedToBottom ? -1 : this.scrollTop,
+    );
 
     if (this.debug) {
       this.debug.recordRender(performance.now() - t0, dirtyCount);
@@ -220,12 +310,6 @@ export class WTerm {
 
     const hasScrollback = this.bridge.getScrollbackCount() > 0;
     this.element.classList.toggle("has-scrollback", hasScrollback);
-
-    if (this._shouldScrollToBottom) {
-      this._scrollToBottom();
-    } else if (!hasScrollback && this.element.scrollTop !== 0) {
-      this.element.scrollTop = 0;
-    }
 
     const title = this.bridge.getTitle();
     if (title !== null && this.onTitle) {
@@ -323,7 +407,8 @@ export class WTerm {
     if (this.resizeObserver) this.resizeObserver.disconnect();
     if (this.input) this.input.destroy();
     this.element.removeEventListener("click", this._onClickFocus);
-    this.element.removeEventListener("scroll", this._onScroll);
+    this.element.removeEventListener("wheel", this._onWheel);
+    this._scrollbarEl?.removeEventListener("scroll", this._onScroll);
     this.element.innerHTML = "";
     if (
       this.debug &&

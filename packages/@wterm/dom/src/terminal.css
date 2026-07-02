@@ -88,8 +88,22 @@
   50% { background: transparent; color: inherit; }
 }
 
-.wterm.has-scrollback {
+/* Synthetic scrollbar strip: its native scrollbar represents the virtual
+   buffer height while the screen itself stays fixed and is repainted in
+   place (terminal-emulator viewport model — never blank while scrolling). */
+.term-scrollbar {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 14px;
   overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+}
+
+.term-scrollbar-spacer {
+  width: 1px;
 }
 
 .wterm ::selection {
