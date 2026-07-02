@@ -99,7 +99,34 @@
   width: 14px;
   overflow-y: auto;
   overflow-x: hidden;
+  z-index: 1;
+  /* Firefox: thin, always-visible */
   scrollbar-width: thin;
+  scrollbar-color: rgba(128, 128, 128, 0.5) transparent;
+}
+
+/* WebKit/Chromium: styling the scrollbar opts out of the macOS
+   auto-hiding overlay behavior, so the thumb stays visible and
+   draggable for fast navigation through large scrollback. */
+.term-scrollbar::-webkit-scrollbar {
+  width: 10px;
+}
+
+.term-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.term-scrollbar::-webkit-scrollbar-thumb {
+  background: rgba(128, 128, 128, 0.45);
+  border-radius: 5px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+.term-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: rgba(160, 160, 160, 0.7);
+  border: 2px solid transparent;
+  background-clip: content-box;
 }
 
 .term-scrollbar-spacer {
