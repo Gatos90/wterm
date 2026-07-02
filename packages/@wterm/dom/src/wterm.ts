@@ -40,6 +40,7 @@ export class WTerm {
   private _shouldScrollToBottom = false;
   private _rowHeight = 0;
   private _onClickFocus: () => void;
+  private _onScroll: () => void;
 
   onData: ((data: string) => void) | null;
   onTitle: ((title: string) => void) | null;
@@ -71,6 +72,7 @@ export class WTerm {
       if (!sel || sel.isCollapsed) this.input?.focus();
     };
     this.element.addEventListener("click", this._onClickFocus);
+    this._onScroll = () => this._scheduleRender();
   }
 
   async init(): Promise<this> {
@@ -92,7 +94,14 @@ export class WTerm {
       this._setRowHeight();
 
       this.renderer = new Renderer(this._container);
+      if (this._rowHeight > 0) this.renderer.rowHeight = this._rowHeight;
       this.renderer.setup(this.cols, this.rows);
+
+      // The scrollback window follows the viewport; scrolling must
+      // trigger a render so rows materialize for the new range.
+      this.element.addEventListener("scroll", this._onScroll, {
+        passive: true,
+      });
 
       this.input = new InputHandler(
         this.element,
@@ -159,6 +168,9 @@ export class WTerm {
     this.cols = cols;
     this.rows = rows;
     this.bridge.resize(cols, rows);
+    if (this.renderer && this._rowHeight > 0) {
+      this.renderer.rowHeight = this._rowHeight;
+    }
     this.renderer?.setup(cols, rows);
     this._scheduleRender();
     if (this.onResize) this.onResize(cols, rows);
@@ -311,6 +323,7 @@ export class WTerm {
     if (this.resizeObserver) this.resizeObserver.disconnect();
     if (this.input) this.input.destroy();
     this.element.removeEventListener("click", this._onClickFocus);
+    this.element.removeEventListener("scroll", this._onScroll);
     this.element.innerHTML = "";
     if (
       this.debug &&

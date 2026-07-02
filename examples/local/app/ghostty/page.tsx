@@ -19,7 +19,15 @@ export default function GhosttyTerminal() {
   const wsRef = useRef<WebSocket | null>(null);
 
   useEffect(() => {
-    GhosttyCore.load({ wasmPath: "/ghostty-vt.wasm" }).then(setCore);
+    // max_scrollback is measured in bytes; 160MB retains ~100k lines.
+    // The windowed renderer keeps the DOM at viewport size regardless.
+    // Override with ?sb=<bytes> to feel other configurations.
+    const sb = Number(
+      new URLSearchParams(window.location.search).get("sb") ?? 160_000_000,
+    );
+    GhosttyCore.load({ wasmPath: "/ghostty-vt.wasm", scrollbackLimit: sb }).then(
+      setCore,
+    );
   }, []);
 
   const handleReady = useCallback(

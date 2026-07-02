@@ -197,10 +197,19 @@ function getBlockBackground(cp: number, fg: string, bg: string): string {
   }
 }
 
+/** Rows rendered above/below the visible scrollback range. */
+const SCROLLBACK_OVERSCAN = 30;
+
 export class Renderer {
   private container: HTMLElement;
   private rows = 0;
   private cols = 0;
+
+  /**
+   * Height of one terminal row in CSS pixels; set by WTerm after probing.
+   * Drives the windowed-scrollback math (spacer heights, visible range).
+   */
+  rowHeight = 17;
 
   private rowEls: HTMLDivElement[] = [];
   private prevCursorRow = -1;
@@ -208,7 +217,16 @@ export class Renderer {
   private prevContainerBg = "";
   private prevRowBg: string[] = [];
 
-  private _scrollbackRowEls: HTMLDivElement[] = [];
+  // Windowed scrollback: only the rows intersecting the scroll viewport
+  // (± overscan) exist as DOM nodes, between two sizing spacers. Rows are
+  // re-read from the core on every window rebuild, so ring-buffer eviction
+  // can never leave stale content behind, and DOM size / layout cost stay
+  // O(viewport) instead of O(history).
+  private _spacerTop: HTMLDivElement | null = null;
+  private _spacerBottom: HTMLDivElement | null = null;
+  private _sbWindowEls: HTMLDivElement[] = [];
+  private _sbFirst = 0;
+  private _sbLast = 0;
   private _renderedScrollbackCount = 0;
 
   constructor(container: HTMLElement) {
@@ -221,10 +239,20 @@ export class Renderer {
     this.container.innerHTML = "";
     this.rowEls = [];
     this.prevRowBg = [];
-    this._scrollbackRowEls = [];
+    this._sbWindowEls = [];
+    this._sbFirst = 0;
+    this._sbLast = 0;
     this._renderedScrollbackCount = 0;
 
     const fragment = document.createDocumentFragment();
+    this._spacerTop = document.createElement("div");
+    this._spacerTop.className = "term-scrollback-spacer";
+    this._spacerTop.style.contain = "strict";
+    this._spacerBottom = document.createElement("div");
+    this._spacerBottom.className = "term-scrollback-spacer";
+    this._spacerBottom.style.contain = "strict";
+    fragment.appendChild(this._spacerTop);
+    fragment.appendChild(this._spacerBottom);
     for (let r = 0; r < rows; r++) {
       const rowEl = document.createElement("div");
       rowEl.className = "term-row";
@@ -372,31 +400,55 @@ export class Renderer {
     return rowEl;
   }
 
-  private syncScrollback(core: TerminalCore): void {
+  /**
+   * Windowed scrollback sync. Renders only the scrollback rows that
+   * intersect the scroll viewport (± overscan) between two spacer divs
+   * that keep the scroll geometry (`scrollHeight`) correct. The window
+   * is rebuilt from fresh core reads whenever the scrollback count, the
+   * visible range, or the buffer contents changed — history is never
+   * cached in the DOM, so ring-buffer trimming can't leave stale rows.
+   */
+  private syncScrollback(core: TerminalCore, contentDirty: boolean): void {
     const scrollbackCount = core.getScrollbackCount();
+    const spacerTop = this._spacerTop;
+    const spacerBottom = this._spacerBottom;
+    if (!spacerTop || !spacerBottom) return;
 
-    if (scrollbackCount === this._renderedScrollbackCount) return;
+    const scroller = this.container.parentElement ?? this.container;
+    const rh = this.rowHeight || 17;
+    const viewH = scroller.clientHeight || rh * this.rows;
+    let first = Math.floor(scroller.scrollTop / rh) - SCROLLBACK_OVERSCAN;
+    let last = Math.ceil((scroller.scrollTop + viewH) / rh) + SCROLLBACK_OVERSCAN;
+    first = Math.max(0, Math.min(first, scrollbackCount));
+    last = Math.max(first, Math.min(last, scrollbackCount));
 
-    if (scrollbackCount > this._renderedScrollbackCount) {
-      const newCount = scrollbackCount - this._renderedScrollbackCount;
-      const firstGridRow = this.rowEls[0] ?? null;
-      const fragment = document.createDocumentFragment();
-
-      for (let i = newCount - 1; i >= 0; i--) {
-        const rowEl = this._buildScrollbackRowEl(core, i);
-        fragment.appendChild(rowEl);
-        this._scrollbackRowEls.push(rowEl);
-      }
-
-      this.container.insertBefore(fragment, firstGridRow);
-    } else {
-      const removeCount = this._renderedScrollbackCount - scrollbackCount;
-      for (let i = 0; i < removeCount; i++) {
-        const el = this._scrollbackRowEls.shift();
-        if (el) el.remove();
-      }
+    if (
+      scrollbackCount === this._renderedScrollbackCount &&
+      first === this._sbFirst &&
+      last === this._sbLast &&
+      !contentDirty
+    ) {
+      return;
     }
 
+    for (const el of this._sbWindowEls) el.remove();
+    this._sbWindowEls = [];
+
+    const fragment = document.createDocumentFragment();
+    for (let r = first; r < last; r++) {
+      // Absolute row r (0 = oldest retained line) → core offset
+      // (0 = newest scrollback line).
+      const rowEl = this._buildScrollbackRowEl(core, scrollbackCount - 1 - r);
+      fragment.appendChild(rowEl);
+      this._sbWindowEls.push(rowEl);
+    }
+    this.container.insertBefore(fragment, spacerBottom);
+
+    spacerTop.style.height = `${first * rh}px`;
+    spacerBottom.style.height = `${(scrollbackCount - last) * rh}px`;
+
+    this._sbFirst = first;
+    this._sbLast = last;
     this._renderedScrollbackCount = scrollbackCount;
   }
 
@@ -410,7 +462,19 @@ export class Renderer {
       resized = true;
     }
 
-    this.syncScrollback(core);
+    // Any dirty grid row implies the buffer advanced, which shifts the
+    // scrollback offsets under fixed absolute rows — the window must be
+    // re-read even when the count itself is saturated at the ring cap.
+    let contentDirty = resized;
+    if (!contentDirty) {
+      for (let r = 0; r < rows; r++) {
+        if (core.isDirtyRow(r)) {
+          contentDirty = true;
+          break;
+        }
+      }
+    }
+    this.syncScrollback(core, contentDirty);
 
     const cursor = core.getCursor();
     const cursorVisible = cursor.visible;
