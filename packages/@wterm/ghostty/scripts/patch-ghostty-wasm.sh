@@ -70,6 +70,45 @@ print('PageList.zig patched for WASM')
 "
 
 # ---------------------------------------------------------------
+# Patch PageList.zig — increaseCapacity clone panic → OutOfSpace
+#
+# Style-heavy streams (many distinct SGR colors, e.g. gradient TUIs)
+# can make cloneFrom fail with StyleSetOutOfMemory even into a
+# doubled-capacity page; upstream panics ("unexpected clone failure",
+# see ghostty-org/ghostty#2497 for the bug class). Returning
+# error.OutOfSpace instead routes callers to their page-split path,
+# which creates fresh pages with fresh style sets — graceful
+# degradation instead of a wasm trap.
+# ---------------------------------------------------------------
+python3 -c "
+with open('$PAGELIST_ZIG', 'r') as f:
+    src = f.read()
+
+old_panic = '''        // cloneFrom only errors if there isn't capacity for the data
+        // from the source page but we're only increasing capacity so
+        // this should never be possible. If it happens, we should crash
+        // because we're in no man's land and can't safely recover.
+        log.err(\"increaseCapacity clone failed err={}\", .{err});
+        @panic(\"unexpected clone failure\");'''
+
+new_panic = '''        // cloneFrom \"should never\" fail here since capacity only grew,
+        // but style-set dedup can still overflow (ghostty#2497 class).
+        // Treat it as OutOfSpace so callers fall back to page splitting
+        // instead of trapping. (wterm wasm patch)
+        log.warn(\"increaseCapacity clone failed err={}; falling back to page split\", .{err});
+        return error.OutOfSpace;'''
+
+if old_panic not in src:
+    raise SystemExit('PageList.zig panic block not found - ghostty version drift?')
+src = src.replace(old_panic, new_panic, 1)
+
+with open('$PAGELIST_ZIG', 'w') as f:
+    f.write(src)
+
+print('PageList.zig increaseCapacity panic patched')
+"
+
+# ---------------------------------------------------------------
 # Patch page.zig — mmap/munmap
 # ---------------------------------------------------------------
 python3 -c "
