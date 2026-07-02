@@ -1,12 +1,14 @@
 #!/bin/bash
-# Patches ghostty source for wasm32-freestanding compatibility.
+# Patches ghostty source for wasm32-freestanding compatibility and
+# wasm-specific robustness.
 #
-# Two files need patching:
-#   1. page.zig — uses posix.mmap/munmap for page memory
-#   2. PageList.zig — pageAllocator() returns Mach VM allocator on macOS
-#
-# Both are replaced with wasm_allocator on WASM targets using
-# comptime isWasm() checks, matching ghostty's own conditional style.
+# Files patched:
+#   1. page.zig — posix.mmap/munmap → wasm_allocator; lossy style clone
+#      on style-set overflow (ghostty#2497 class)
+#   2. PageList.zig — pageAllocator() Mach VM → wasm_allocator;
+#      increaseCapacity clone panic → error.OutOfSpace
+#   3. Terminal.zig — resize reflow disabled on wasm (reflow with
+#      saturated style sets livelocks grow-after-shrink resizes)
 #
 # Pinned to ghostty v1.3.1 — verify after version bumps.
 set -euo pipefail
@@ -14,6 +16,7 @@ set -euo pipefail
 GHOSTTY_SRC="$1"
 PAGE_ZIG="$GHOSTTY_SRC/src/terminal/page.zig"
 PAGELIST_ZIG="$GHOSTTY_SRC/src/terminal/PageList.zig"
+TERMINAL_ZIG="$GHOSTTY_SRC/src/terminal/Terminal.zig"
 
 if [[ ! -f "$PAGE_ZIG" ]]; then
   echo "Error: $PAGE_ZIG not found"
@@ -238,4 +241,97 @@ with open('$PAGE_ZIG', 'w') as f:
     f.write(src)
 
 print('page.zig patched for WASM')
+"
+
+# ---------------------------------------------------------------
+# Patch page.zig — lossy style clone on style-set overflow
+# ---------------------------------------------------------------
+python3 -c "
+with open('$PAGE_ZIG', 'r') as f:
+    src = f.read()
+
+if 'Lossy degradation (wterm wasm patch)' in src:
+    print('page.zig clone already patched')
+    raise SystemExit(0)
+
+old = '''                    const other_style = other.styles.get(other.memory, src_cell.style_id);
+                    dst_cell.style_id = self.styles.addWithId(
+                        self.memory,
+                        other_style.*,
+                        src_cell.style_id,
+                    ) catch |e| switch (e) {
+                        // The style set capacity needs to be increased.
+                        error.OutOfMemory => return error.StyleSetOutOfMemory,
+
+                        // The style set needs to be rehashed.
+                        error.NeedsRehash => return error.StyleSetNeedsRehash,
+                    } orelse src_cell.style_id;'''
+
+new = '''                    const other_style = other.styles.get(other.memory, src_cell.style_id);
+                    dst_cell.style_id = self.styles.addWithId(
+                        self.memory,
+                        other_style.*,
+                        src_cell.style_id,
+                    ) catch |e| switch (e) {
+                        // Lossy degradation (wterm wasm patch): a style that
+                        // no longer fits the destination set is dropped
+                        // instead of failing the whole clone (ghostty#2497
+                        // class saturation would otherwise fail clones
+                        // repeatedly during reflow splits).
+                        error.OutOfMemory => {
+                            dst_cell.style_id = stylepkg.default_id;
+                            break :style;
+                        },
+
+                        // The style set needs to be rehashed.
+                        error.NeedsRehash => return error.StyleSetNeedsRehash,
+                    } orelse src_cell.style_id;'''
+
+if old not in src:
+    raise SystemExit('page.zig clone style block not found - version drift?')
+src = src.replace(old, new, 1)
+with open('$PAGE_ZIG', 'w') as f:
+    f.write(src)
+print('page.zig lossy style clone patched')
+"
+
+# ---------------------------------------------------------------
+# Patch Terminal.zig — disable resize reflow on wasm
+# ---------------------------------------------------------------
+python3 -c "
+with open('$TERMINAL_ZIG', 'r') as f:
+    src = f.read()
+
+if 'wterm wasm patch: reflow disabled' in src:
+    print('Terminal.zig already patched')
+    raise SystemExit(0)
+
+old = '''    try primary.resize(.{
+        .cols = cols,
+        .rows = rows,
+        .reflow = self.modes.get(.wraparound),
+        .prompt_redraw = self.flags.shell_redraws_prompt,
+    });'''
+
+new = '''    try primary.resize(.{
+        .cols = cols,
+        .rows = rows,
+        // wterm wasm patch: reflow disabled. Reflowing scrollback with
+        // saturated style sets livelocks on grow-after-shrink resizes
+        // (ghostty#2497/#43 class); until fixed upstream, wasm builds keep
+        // soft-wrapped lines at their original width, matching wterm's
+        // built-in Zig core semantics.
+        .reflow = if (comptime @import(\"builtin\").target.cpu.arch.isWasm())
+            false
+        else
+            self.modes.get(.wraparound),
+        .prompt_redraw = self.flags.shell_redraws_prompt,
+    });'''
+
+if old not in src:
+    raise SystemExit('Terminal.zig resize block not found - version drift?')
+src = src.replace(old, new, 1)
+with open('$TERMINAL_ZIG', 'w') as f:
+    f.write(src)
+print('Terminal.zig resize reflow patched')
 "
