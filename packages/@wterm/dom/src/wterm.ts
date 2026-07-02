@@ -46,6 +46,7 @@ export class WTerm {
   private _scrollSpacer: HTMLDivElement | null = null;
   private _scrollSpacerH = -1;
   private _pinnedToBottom = true;
+  private _suppressUnpin = false;
 
   onData: ((data: string) => void) | null;
   onTitle: ((title: string) => void) | null;
@@ -90,7 +91,12 @@ export class WTerm {
     this.element.addEventListener("click", this._onClickFocus);
 
     this._onScroll = () => {
-      this._pinnedToBottom = this._isScrolledToBottom();
+      if (this._suppressUnpin) {
+        this._suppressUnpin = false;
+        this._pinnedToBottom = true;
+      } else {
+        this._pinnedToBottom = this._isScrolledToBottom();
+      }
       // Skip the render debounce timer: scroll repaints want the very
       // next frame for minimum visual latency.
       if (this.rafId == null) {
@@ -213,7 +219,15 @@ export class WTerm {
 
   private _scrollToBottom(): void {
     const el = this._scrollbarEl;
-    if (el) el.scrollTop = this._maxScrollTop();
+    if (!el) return;
+    const target = this._maxScrollTop();
+    if (el.scrollTop !== target) {
+      // The scroll event this assignment fires must not unpin: by the time
+      // it dispatches, new output may have grown the scrollbar again, making
+      // the position read as "not at bottom" (the unpin race).
+      this._suppressUnpin = true;
+      el.scrollTop = target;
+    }
   }
 
   /** Keep the synthetic scrollbar's virtual height in sync with history. */
