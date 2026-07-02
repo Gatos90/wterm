@@ -86,6 +86,14 @@ export class GhosttyCore implements TerminalCore {
   private _cols = 0;
   private _rows = 0;
 
+  /** Bumped on every write/resize; invalidates the scrollback line cache. */
+  private _generation = 0;
+  private _lineCache: {
+    offset: number;
+    generation: number;
+    cells: CellData[];
+  } | null = null;
+
   private constructor(wasm: GhosttyWasm, options: GhosttyOptions) {
     this.wasm = wasm;
     this._options = options;
@@ -151,6 +159,7 @@ export class GhosttyCore implements TerminalCore {
       fg: DEFAULT_COLOR,
       bg: DEFAULT_COLOR,
       flags: cell.flags,
+      width: cell.width,
     };
     if (cell.colorFlags & 1)
       result.fgRgb = packRgb(cell.fgR, cell.fgG, cell.fgB);
@@ -232,11 +241,28 @@ export class GhosttyCore implements TerminalCore {
     return this.wasm.exports.get_scrollback_count(this.termPtr);
   }
 
-  getScrollbackCell(offset: number, col: number): CellData {
+  /**
+   * Read one full scrollback line with a single WASM call. Results are
+   * memoized per (offset, write-generation) so the renderer's per-cell
+   * `getScrollbackCell` loop over the same line costs one crossing.
+   */
+  getScrollbackLine(offset: number): CellData[] {
+    if (
+      this._lineCache &&
+      this._lineCache.offset === offset &&
+      this._lineCache.generation === this._generation
+    ) {
+      return this._lineCache.cells;
+    }
+
+    // Scrollback colors resolve against the render palette; make sure
+    // the render state is fresh before reading.
+    this._ensureViewport();
+
     const maxCols = this._cols;
     const lineSize = maxCols * CELL_BYTES;
     const bufPtr = allocBuffer(this.wasm, lineSize);
-    if (bufPtr === 0) return BLANK_CELL;
+    if (bufPtr === 0) return [];
 
     const len = this.wasm.exports.get_scrollback_line(
       this.termPtr,
@@ -244,43 +270,43 @@ export class GhosttyCore implements TerminalCore {
       bufPtr,
       maxCols,
     );
-    if (len === 0 || col >= len) {
-      freeBuffer(this.wasm, bufPtr, lineSize);
-      return BLANK_CELL;
+    const cells: CellData[] = new Array(len);
+    if (len > 0) {
+      const view = new DataView(
+        this.wasm.exports.memory.buffer,
+        bufPtr,
+        lineSize,
+      );
+      for (let col = 0; col < len; col++) {
+        const cell = parseCell(view, col * CELL_BYTES);
+        const result: CellData = {
+          char: cell.codepoint || 32,
+          fg: DEFAULT_COLOR,
+          bg: DEFAULT_COLOR,
+          flags: cell.flags,
+          width: cell.width,
+        };
+        if (cell.colorFlags & 1)
+          result.fgRgb = packRgb(cell.fgR, cell.fgG, cell.fgB);
+        if (cell.colorFlags & 2)
+          result.bgRgb = packRgb(cell.bgR, cell.bgG, cell.bgB);
+        cells[col] = result;
+      }
     }
-
-    const view = new DataView(
-      this.wasm.exports.memory.buffer,
-      bufPtr,
-      lineSize,
-    );
-    const cell = parseCell(view, col * CELL_BYTES);
     freeBuffer(this.wasm, bufPtr, lineSize);
 
-    return {
-      char: cell.codepoint || 32,
-      fg: DEFAULT_COLOR,
-      bg: DEFAULT_COLOR,
-      flags: cell.flags,
-      fgRgb: packRgb(cell.fgR, cell.fgG, cell.fgB),
-      bgRgb: packRgb(cell.bgR, cell.bgG, cell.bgB),
-    };
+    this._lineCache = { offset, generation: this._generation, cells };
+    return cells;
+  }
+
+  getScrollbackCell(offset: number, col: number): CellData {
+    const cells = this.getScrollbackLine(offset);
+    if (col >= cells.length) return BLANK_CELL;
+    return cells[col];
   }
 
   getScrollbackLineLen(offset: number): number {
-    const maxCols = this._cols;
-    const lineSize = maxCols * CELL_BYTES;
-    const bufPtr = allocBuffer(this.wasm, lineSize);
-    if (bufPtr === 0) return 0;
-
-    const len = this.wasm.exports.get_scrollback_line(
-      this.termPtr,
-      offset,
-      bufPtr,
-      maxCols,
-    );
-    freeBuffer(this.wasm, bufPtr, lineSize);
-    return len;
+    return this.getScrollbackLine(offset).length;
   }
 
   // -- Debug --
@@ -293,6 +319,7 @@ export class GhosttyCore implements TerminalCore {
 
   private _invalidate(): void {
     this._viewportStale = true;
+    this._generation++;
   }
 
   private _allocViewportBuffer(): void {

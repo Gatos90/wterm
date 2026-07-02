@@ -7,6 +7,12 @@ export interface CellData {
   fgRgb?: number;
   /** Resolved 24-bit background color (0xRRGGBB). Present when the core provides true color. */
   bgRgb?: number;
+  /**
+   * Display width of the cell: 1 = normal, 2 = wide (CJK/emoji),
+   * 0 = spacer cell occupied by the tail of a preceding wide glyph.
+   * Present when the core tracks glyph width (e.g. @wterm/ghostty).
+   */
+  width?: number;
 }
 
 export interface CursorState {
@@ -59,6 +65,14 @@ export interface TerminalCore {
   getScrollbackCount(): number;
   getScrollbackCell(offset: number, col: number): CellData;
   getScrollbackLineLen(offset: number): number;
+  /**
+   * Optional bulk read of one scrollback line. Returns all cells of the
+   * line in a single call, which cores can implement much more cheaply
+   * than per-cell `getScrollbackCell` reads (one WASM boundary crossing
+   * instead of one per cell). Returns an empty array when `offset` is
+   * out of range.
+   */
+  getScrollbackLine?(offset: number): CellData[];
 
   // -- Debug --
   getUnhandledSequences(): UnhandledSequence[];

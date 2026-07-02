@@ -287,27 +287,110 @@ export fn get_rows(ptr: usize) u32 {
 
 // -- Scrollback -------------------------------------------------
 
-export fn get_scrollback_count(ptr: usize) u32 {
-    const state = stateFromPtr(ptr);
+/// Number of rows in the scrollback history: total rows across all
+/// pages minus the active area.
+fn historyRows(state: *State) usize {
     const screen: *Screen = state.terminal.screens.active;
     var total: usize = 0;
     var node_ = screen.pages.pages.first;
     while (node_) |node| : (node_ = node.next) {
         total += node.data.size.rows;
     }
-    if (total <= state.terminal.rows) return 0;
-    return @intCast(total - state.terminal.rows);
+    const active_rows: usize = state.terminal.rows;
+    if (total <= active_rows) return 0;
+    return total - active_rows;
 }
 
+export fn get_scrollback_count(ptr: usize) u32 {
+    return @intCast(historyRows(stateFromPtr(ptr)));
+}
+
+/// Write one scrollback line into a JS-provided flat cell buffer using
+/// the same 16-byte cell layout as `get_viewport`.
+///
+/// `offset` 0 is the *newest* scrollback line (the row directly above
+/// the active area), matching the convention of @wterm/core's built-in
+/// Zig core and the @wterm/dom renderer.
+///
+/// Returns the number of cells written (the line's column count capped
+/// at `max_cols`), or 0 if `offset` is out of range.
 export fn get_scrollback_line(ptr: usize, offset: u32, buf_ptr: [*]u8, max_cols: u32) u32 {
-    _ = ptr;
-    _ = offset;
-    _ = buf_ptr;
-    _ = max_cols;
-    // TODO: scrollback line reading requires navigating the page list
-    // backwards. This is a complex operation that will be implemented
-    // when scrollback support is prioritized.
-    return 0;
+    const state = stateFromPtr(ptr);
+    const screen: *Screen = state.terminal.screens.active;
+
+    const history = historyRows(state);
+    if (offset >= history) return 0;
+
+    // .history y counts from the oldest row; convert from newest-first.
+    const y: usize = history - 1 - offset;
+    const pin = screen.pages.pin(.{ .history = .{
+        .x = 0,
+        .y = @intCast(y),
+    } }) orelse return 0;
+
+    const p = &pin.node.data;
+    const rac = pin.rowAndCell();
+    const cells = p.getCells(rac.row);
+    const palette = &state.render.colors.palette;
+
+    // Trim trailing cells that were never written (no codepoint, no
+    // style, no explicit colors) so the returned length reflects the
+    // used width of the line, like the built-in Zig core.
+    var n: usize = @min(cells.len, max_cols);
+    while (n > 0) : (n -= 1) {
+        const c = &cells[n - 1];
+        if (c.content_tag != .codepoint and c.content_tag != .codepoint_grapheme) break;
+        if (c.content.codepoint != 0 or c.style_id > 0) break;
+    }
+
+    var offset_bytes: usize = 0;
+    for (cells[0..n]) |*raw| {
+        const style: Style = if (raw.style_id > 0)
+            p.styles.get(p.memory, raw.style_id).*
+        else
+            .{};
+
+        const cp: u32 = switch (raw.content_tag) {
+            .codepoint, .codepoint_grapheme => raw.content.codepoint,
+            else => 0,
+        };
+
+        const has_fg = style.fg_color != .none;
+        const has_bg_style = style.bg_color != .none;
+        const has_bg_cell = raw.content_tag == .bg_color_palette or raw.content_tag == .bg_color_rgb;
+        const has_bg = has_bg_style or has_bg_cell;
+
+        const fg = if (has_fg) resolveRgb(style.fg_color, palette) else color.RGB{};
+        const bg = if (has_bg_cell) switch (raw.content_tag) {
+            .bg_color_palette => palette[raw.content.color_palette],
+            .bg_color_rgb => blk: {
+                const c = raw.content.color_rgb;
+                break :blk color.RGB{ .r = c.r, .g = c.g, .b = c.b };
+            },
+            else => unreachable,
+        } else if (has_bg_style) resolveRgb(style.bg_color, palette) else color.RGB{};
+
+        const flags = packFlags(style);
+        const width = cellWidth(raw.*);
+        const color_flags: u8 = (if (has_fg) @as(u8, 1) else 0) | (if (has_bg) @as(u8, 2) else 0);
+
+        std.mem.writeInt(u32, buf_ptr[offset_bytes..][0..4], cp, .little);
+        buf_ptr[offset_bytes + 4] = fg.r;
+        buf_ptr[offset_bytes + 5] = fg.g;
+        buf_ptr[offset_bytes + 6] = fg.b;
+        buf_ptr[offset_bytes + 7] = bg.r;
+        buf_ptr[offset_bytes + 8] = bg.g;
+        buf_ptr[offset_bytes + 9] = bg.b;
+        buf_ptr[offset_bytes + 10] = flags;
+        buf_ptr[offset_bytes + 11] = width;
+        buf_ptr[offset_bytes + 12] = color_flags;
+        buf_ptr[offset_bytes + 13] = 0;
+        buf_ptr[offset_bytes + 14] = 0;
+        buf_ptr[offset_bytes + 15] = 0;
+        offset_bytes += CELL_BYTES;
+    }
+
+    return @intCast(n);
 }
 
 // -- Responses --------------------------------------------------
