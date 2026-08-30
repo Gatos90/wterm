@@ -118,7 +118,7 @@ describe("WTerm", () => {
       const term = new WTerm(element);
       await term.init();
       const rows = element.querySelectorAll(".term-row");
-      expect(rows.length).toBe(24);
+      expect(rows.length).toBe(25);
     });
 
     it("creates a hidden textarea for input", async () => {

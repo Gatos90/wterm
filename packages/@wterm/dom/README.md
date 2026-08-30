@@ -46,6 +46,7 @@ new WTerm(element: HTMLElement, options?: WTermOptions)
 | `autoResize` | `boolean` | `true` | Auto-resize based on container dimensions |
 | `cursorBlink` | `boolean` | `false` | Enable cursor blinking animation |
 | `debug` | `boolean` | `false` | Enable debug mode. Exposes a `DebugAdapter` on the instance (`wt.debug`) for inspecting escape sequences, cell data, render performance, and unhandled CSI sequences. |
+| `blocks` | `BlocksOptions` | — | Render selected buffer ranges as application-managed block containers. Alternate-screen applications continue to use the flat terminal renderer. |
 | `onData` | `(data: string) => void` | — | Called when the terminal produces data (user input or host response). When omitted, input is echoed back automatically. |
 | `onTitle` | `(title: string) => void` | — | Called when the terminal title changes |
 | `onResize` | `(cols: number, rows: number) => void` | — | Called on resize |
@@ -57,8 +58,39 @@ new WTerm(element: HTMLElement, options?: WTermOptions)
 | `init(): Promise<WTerm>` | Load WASM and start rendering |
 | `write(data: string \| Uint8Array)` | Write data to the terminal |
 | `resize(cols, rows)` | Resize the terminal grid |
+| `lineToPx(line)` | Return the vertical pixel position of a retained buffer line |
+| `setBlocks(options \| null)` | Enable, replace, or disable blocks mode |
+| `setBlocksDirty()` | Invalidate block ranges or block UI measurements and schedule a render |
 | `focus()` | Focus the terminal element |
 | `destroy()` | Clean up event listeners and DOM |
+
+### Blocks mode
+
+Blocks mode lets a host application wrap retained buffer ranges in stable DOM
+containers with header and body slots. The host supplies the current ranges and
+can mount its own UI into those slots:
+
+```ts
+const term = new WTerm(element, {
+  blocks: {
+    provider: () => ranges,
+    chrome: {
+      headerPx: 52,
+      padXPx: 15,
+      padTopPx: 8,
+      padBottomPx: 10,
+      gapPx: 14,
+      borderPx: 1,
+    },
+    onBlockMount: (id, slots) => mountHeader(id, slots.header),
+    onBlockUnmount: (id) => unmountHeader(id),
+  },
+});
+```
+
+Call `setBlocksDirty()` after ranges, collapsed state, or mounted body heights
+change. Styling for `.term-block`, `.term-block-header`, and `.term-block-body`
+remains under the host application's control.
 
 ### `WebSocketTransport`
 

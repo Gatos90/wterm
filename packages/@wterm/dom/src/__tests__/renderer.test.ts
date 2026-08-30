@@ -42,7 +42,7 @@ describe("Renderer", () => {
       const renderer = new Renderer(container);
       renderer.setup(80, 24);
       const rows = container.querySelectorAll(".term-row");
-      expect(rows).toHaveLength(24);
+      expect(rows).toHaveLength(25);
     });
 
     it("clears previous content on re-setup", () => {
@@ -50,7 +50,7 @@ describe("Renderer", () => {
       renderer.setup(80, 24);
       renderer.setup(40, 12);
       const rows = container.querySelectorAll(".term-row");
-      expect(rows).toHaveLength(12);
+      expect(rows).toHaveLength(13);
     });
   });
 
@@ -82,11 +82,11 @@ describe("Renderer", () => {
       const bridge1 = createMockBridge(2, 1, [[makeCell("X")]]);
       const renderer = new Renderer(container);
       renderer.render(bridge1 as any);
-      expect(container.querySelectorAll(".term-row")).toHaveLength(1);
+      expect(container.querySelectorAll(".term-row")).toHaveLength(2);
 
       const bridge2 = createMockBridge(4, 3, []);
       renderer.render(bridge2 as any);
-      expect(container.querySelectorAll(".term-row")).toHaveLength(3);
+      expect(container.querySelectorAll(".term-row")).toHaveLength(4);
     });
 
     it("skips clean rows", () => {

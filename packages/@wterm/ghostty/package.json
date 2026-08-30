@@ -23,7 +23,7 @@
     "rebuild-wasm": "bash scripts/build-wasm.sh"
   },
   "dependencies": {
-    "@wterm/core": "workspace:*"
+    "@wterm/core": "file:../core"
   },
   "devDependencies": {
     "@internal/ts": "workspace:*",

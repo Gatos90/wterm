@@ -33,7 +33,7 @@
     "type-check": "tsc --noEmit"
   },
   "dependencies": {
-    "@wterm/core": "workspace:*"
+    "@wterm/core": "file:../core"
   },
   "devDependencies": {
     "@internal/ts": "workspace:*",

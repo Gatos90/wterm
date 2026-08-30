@@ -1,5 +1,7 @@
 import { WasmBridge, type TerminalCore } from "@wterm/core";
 import { Renderer } from "./renderer.js";
+import { BlocksRenderer } from "./blocksRenderer.js";
+import type { BlocksOptions } from "./blocks.js";
 import { InputHandler } from "./input.js";
 import { DebugAdapter } from "./debug.js";
 
@@ -15,6 +17,12 @@ export interface WTermOptions {
   autoResize?: boolean;
   cursorBlink?: boolean;
   debug?: boolean;
+  /**
+   * Blocks mode: marker-delimited buffer regions render as real HTML block
+   * containers wrapping their own row divs; uncovered lines render as bare
+   * rows (the live tail). Alt-screen always falls back to the flat path.
+   */
+  blocks?: BlocksOptions;
   onData?: (data: string) => void;
   onTitle?: (title: string) => void;
   onResize?: (cols: number, rows: number) => void;
@@ -32,6 +40,9 @@ export class WTerm {
   private wasmUrl: string | undefined;
   private _debugEnabled: boolean;
   private renderer: Renderer | null = null;
+  private _blocksOpts: BlocksOptions | null = null;
+  private _blocksRenderer: BlocksRenderer | null = null;
+  private _blocksActive = false;
   private input: InputHandler | null = null;
   private rafId: number | null = null;
   private _renderTimer: ReturnType<typeof setTimeout> | null = null;
@@ -66,6 +77,7 @@ export class WTerm {
     this.onData = options.onData || null;
     this.onTitle = options.onTitle || null;
     this.onResize = options.onResize || null;
+    this._blocksOpts = options.blocks ?? null;
 
     this._container = document.createElement("div");
     this._container.className = "term-grid";
@@ -231,15 +243,61 @@ export class WTerm {
   }
 
   /** Keep the synthetic scrollbar's virtual height in sync with history. */
-  private _syncScrollbar(): void {
-    if (!this._scrollbarEl || !this._scrollSpacer || !this.bridge) return;
-    const rh = this._rowHeight || 17;
-    const sb = this.bridge.getScrollbackCount();
-    const h = sb * rh + this._scrollbarEl.clientHeight;
-    if (h !== this._scrollSpacerH) {
+  private _syncScrollbar(blocksActive: boolean): void {
+    if (!this._scrollbarEl || !this.bridge) return;
+    const clientH = this._scrollbarEl.clientHeight;
+    let h: number;
+    if (blocksActive && this._blocksRenderer) {
+      const layout = this._blocksRenderer.layout(this.bridge);
+      h = Math.max(layout.virtualHeight, clientH);
+    } else {
+      const rh = this._rowHeight || 17;
+      const sb = this.bridge.getScrollbackCount();
+      h = sb * rh + clientH;
+    }
+    if (this._scrollSpacer && h !== this._scrollSpacerH) {
       this._scrollSpacer.style.height = `${h}px`;
       this._scrollSpacerH = h;
     }
+  }
+
+  /**
+   * Virtual pixel position of a buffer line's top edge. Accounts for
+   * block chrome when blocks mode is active; plain `line × rowHeight`
+   * otherwise.
+   */
+  lineToPx(line: number): number {
+    if (this._blocksActive && this._blocksRenderer && this.bridge) {
+      return this._blocksRenderer.lineToPx(this.bridge, line);
+    }
+    return line * (this._rowHeight || 17);
+  }
+
+  /**
+   * Enable, replace, or disable blocks mode at runtime. The next render
+   * rebuilds the grid DOM for the new mode.
+   */
+  setBlocks(opts: BlocksOptions | null): void {
+    this._blocksOpts = opts;
+    if (opts && this._blocksRenderer) {
+      this._blocksRenderer.setOptions(opts);
+    }
+    this._scheduleRender();
+  }
+
+  /**
+   * Tell the renderer that block ranges or block UI state changed (entry
+   * added/dismissed, widget resized, collapse toggled) so the layout table
+   * is rebuilt. Keeps the view pinned if it was pinned.
+   */
+  setBlocksDirty(): void {
+    if (!this._blocksRenderer) {
+      this._scheduleRender();
+      return;
+    }
+    this._blocksRenderer.invalidate();
+    this._shouldScrollToBottom = this._pinnedToBottom;
+    this._scheduleRender();
   }
 
   write(data: string | Uint8Array): void {
@@ -265,7 +323,14 @@ export class WTerm {
     if (this.renderer && this._rowHeight > 0) {
       this.renderer.rowHeight = this._rowHeight;
     }
-    this.renderer?.setup(cols, rows);
+    if (this._blocksRenderer && this._rowHeight > 0) {
+      this._blocksRenderer.rowHeight = this._rowHeight;
+    }
+    if (this._blocksActive) {
+      this._blocksRenderer?.invalidate();
+    } else {
+      this.renderer?.setup(cols, rows);
+    }
     this._scheduleRender();
     if (this.onResize) this.onResize(cols, rows);
   }
@@ -306,17 +371,53 @@ export class WTerm {
       }
     }
 
-    this._syncScrollbar();
+    // Blocks mode renders through the segment layout; alt-screen apps
+    // (vim, htop) always get the flat fixed-screen path.
+    const blocksActive =
+      this._blocksOpts !== null && !this.bridge.usingAltScreen();
+    if (blocksActive && !this._blocksRenderer && this._blocksOpts) {
+      this._blocksRenderer = new BlocksRenderer(
+        this._container,
+        this._blocksOpts,
+      );
+      this._blocksRenderer.rowHeight = this._rowHeight || 17;
+    }
+    if (blocksActive !== this._blocksActive) {
+      this._blocksActive = blocksActive;
+      this.element.classList.toggle("blocks-mode", blocksActive);
+      if (blocksActive) {
+        // Leaving the flat path: drop its fixed rows and its transform.
+        this._container.innerHTML = "";
+        this._container.style.transform = "";
+        this._container.style.background = "";
+        this._blocksRenderer?.invalidate();
+      } else {
+        // Back to flat: unmount all block containers, rebuild fixed rows.
+        this._blocksRenderer?.releaseAll();
+        this.renderer.setup(this.cols, this.rows);
+      }
+      this._shouldScrollToBottom = this._pinnedToBottom;
+    }
+
+    this._syncScrollbar(blocksActive);
     if (this._shouldScrollToBottom) {
       this._shouldScrollToBottom = false;
       this._scrollToBottom();
       this._pinnedToBottom = true;
     }
 
-    this.renderer.render(
-      this.bridge,
-      this._pinnedToBottom ? -1 : this.scrollTop,
-    );
+    if (blocksActive && this._blocksRenderer) {
+      this._blocksRenderer.render(
+        this.bridge,
+        this._pinnedToBottom ? -1 : this.scrollTop,
+        this._scrollbarEl?.clientHeight ?? this.rows * (this._rowHeight || 17),
+      );
+    } else {
+      this.renderer.render(
+        this.bridge,
+        this._pinnedToBottom ? -1 : this.scrollTop,
+      );
+    }
 
     if (this.debug) {
       this.debug.recordRender(performance.now() - t0, dirtyCount);
@@ -416,6 +517,8 @@ export class WTerm {
 
   destroy(): void {
     this._destroyed = true;
+    this._blocksRenderer?.releaseAll();
+    this._blocksRenderer = null;
     if (this._renderTimer != null) clearTimeout(this._renderTimer);
     if (this.rafId != null) cancelAnimationFrame(this.rafId);
     if (this.resizeObserver) this.resizeObserver.disconnect();

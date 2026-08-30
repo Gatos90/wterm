@@ -63,9 +63,60 @@
   vertical-align: top;
 }
 
-.term-block {
+/* Box-drawing glyph cell (U+2580–U+259F rendered as CSS backgrounds). */
+.term-glyph {
   width: 1ch;
   overflow: hidden;
+}
+
+/* ---- Blocks mode -------------------------------------------------------
+   The grid's children are real block containers wrapping their region's
+   own row divs, plus bare rows for the live tail. Everything is
+   absolutely positioned from the renderer's segment layout table; the
+   host app styles the look (colors, borders, radius) via .term-block. */
+.wterm.blocks-mode .term-grid {
+  position: relative;
+  height: 100%;
+}
+
+.wterm.blocks-mode .term-grid > .term-row {
+  position: absolute;
+  left: var(--wtb-pad-x, 0px);
+  right: var(--wtb-pad-x, 0px);
+}
+
+.term-block {
+  position: absolute;
+  left: 0;
+  right: 0;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.term-block-header {
+  flex: none;
+  position: relative;
+  overflow: hidden;
+}
+
+.term-block-rows {
+  flex: none;
+  position: relative;
+  overflow: hidden;
+}
+
+.term-block-rows > .term-row {
+  position: absolute;
+  left: var(--wtb-pad-x, 0px);
+  right: var(--wtb-pad-x, 0px);
+}
+
+.term-block-body {
+  flex: 1;
+  min-height: 0;
+  position: relative;
 }
 
 .term-cursor {

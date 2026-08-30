@@ -197,6 +197,122 @@ function getBlockBackground(cp: number, fg: string, bg: string): string {
   }
 }
 
+export type CellReader = (col: number) => {
+  char: number;
+  fg: number;
+  bg: number;
+  flags: number;
+  fgRgb?: number;
+  bgRgb?: number;
+};
+
+/**
+ * Paint one buffer line into a row element: run-length span coalescing,
+ * cursor cell, box-drawing glyphs. Shared between the flat renderer and
+ * the blocks renderer. Returns the full-width row background (CSS color
+ * or "") so callers can apply their own row-bg caching strategy.
+ */
+export function paintRowContent(
+  rowEl: HTMLDivElement,
+  getCell: CellReader,
+  lineLen: number,
+  cursorCol: number,
+  cols: number,
+): string {
+  let html = "";
+  let runStyle = "";
+  let runText = "";
+  let runStart = 0;
+
+  const flushRun = (endCol: number) => {
+    if (!runText) return;
+    const escaped = escapeHTML(runText);
+
+    if (cursorCol >= runStart && cursorCol < endCol) {
+      const offset = cursorCol - runStart;
+      const chars = [...runText];
+      const before = chars.slice(0, offset).join("");
+      const cursorChar = chars[offset] || " ";
+      const after = chars.slice(offset + 1).join("");
+
+      if (before) {
+        html += runStyle
+          ? `<span style="${runStyle}">${escapeHTML(before)}</span>`
+          : `<span>${escapeHTML(before)}</span>`;
+      }
+      html += runStyle
+        ? `<span class="term-cursor" style="${runStyle}">${escapeHTML(cursorChar)}</span>`
+        : `<span class="term-cursor">${escapeHTML(cursorChar)}</span>`;
+      if (after) {
+        html += runStyle
+          ? `<span style="${runStyle}">${escapeHTML(after)}</span>`
+          : `<span>${escapeHTML(after)}</span>`;
+      }
+    } else {
+      html += runStyle
+        ? `<span style="${runStyle}">${escaped}</span>`
+        : `<span>${escaped}</span>`;
+    }
+  };
+
+  for (let col = 0; col < cols; col++) {
+    const cell = getCell(col);
+    const inBounds = col < lineLen;
+    const cp = inBounds ? cell.char : 0;
+
+    if (inBounds && cp >= 0x2580 && cp <= 0x259f) {
+      flushRun(col);
+
+      const colors = resolveColors(
+        cell.fg,
+        cell.bg,
+        cell.flags,
+        cell.fgRgb,
+        cell.bgRgb,
+      );
+      const cls = col === cursorCol ? "term-glyph term-cursor" : "term-glyph";
+      const bg = getBlockBackground(cp, colors.fg, colors.bg);
+      const dim = cell.flags & FLAG_DIM ? "opacity:0.5;" : "";
+      html += `<span class="${cls}" style="background:${bg};${dim}"></span>`;
+
+      runStyle = "";
+      runText = "";
+      runStart = col + 1;
+    } else {
+      const ch = inBounds && cp >= 32 ? String.fromCodePoint(cp) : " ";
+      const style = inBounds
+        ? buildCellStyle(cell.fg, cell.bg, cell.flags, cell.fgRgb, cell.bgRgb)
+        : "";
+
+      if (style !== runStyle) {
+        flushRun(col);
+        runStyle = style;
+        runText = ch;
+        runStart = col;
+      } else {
+        runText += ch;
+      }
+    }
+  }
+  flushRun(cols);
+
+  rowEl.innerHTML = html;
+
+  let bgCss = "";
+  if (lineLen >= cols && cols > 0) {
+    const lastCell = getCell(cols - 1);
+    let bgIdx = lastCell.bg;
+    let bgR = lastCell.bgRgb;
+    if (lastCell.flags & FLAG_REVERSE) {
+      bgIdx = lastCell.fg;
+      bgR = lastCell.fgRgb;
+      if (bgR === undefined && bgIdx === DEFAULT_COLOR) bgIdx = 7;
+    }
+    bgCss = cellBgCSS(bgIdx, bgR) || "";
+  }
+  return bgCss;
+}
+
 export class Renderer {
   private container: HTMLElement;
   private rows = 0;
@@ -252,109 +368,12 @@ export class Renderer {
 
   private _buildRowContent(
     rowEl: HTMLDivElement,
-    getCell: (col: number) => {
-      char: number;
-      fg: number;
-      bg: number;
-      flags: number;
-      fgRgb?: number;
-      bgRgb?: number;
-    },
+    getCell: CellReader,
     lineLen: number,
     cursorCol: number,
     rowIndex: number,
   ): void {
-    let html = "";
-    let runStyle = "";
-    let runText = "";
-    let runStart = 0;
-
-    const flushRun = (endCol: number) => {
-      if (!runText) return;
-      const escaped = escapeHTML(runText);
-
-      if (cursorCol >= runStart && cursorCol < endCol) {
-        const offset = cursorCol - runStart;
-        const chars = [...runText];
-        const before = chars.slice(0, offset).join("");
-        const cursorChar = chars[offset] || " ";
-        const after = chars.slice(offset + 1).join("");
-
-        if (before) {
-          html += runStyle
-            ? `<span style="${runStyle}">${escapeHTML(before)}</span>`
-            : `<span>${escapeHTML(before)}</span>`;
-        }
-        html += runStyle
-          ? `<span class="term-cursor" style="${runStyle}">${escapeHTML(cursorChar)}</span>`
-          : `<span class="term-cursor">${escapeHTML(cursorChar)}</span>`;
-        if (after) {
-          html += runStyle
-            ? `<span style="${runStyle}">${escapeHTML(after)}</span>`
-            : `<span>${escapeHTML(after)}</span>`;
-        }
-      } else {
-        html += runStyle
-          ? `<span style="${runStyle}">${escaped}</span>`
-          : `<span>${escaped}</span>`;
-      }
-    };
-
-    for (let col = 0; col < this.cols; col++) {
-      const cell = getCell(col);
-      const inBounds = col < lineLen;
-      const cp = inBounds ? cell.char : 0;
-
-      if (inBounds && cp >= 0x2580 && cp <= 0x259f) {
-        flushRun(col);
-
-        const colors = resolveColors(
-          cell.fg,
-          cell.bg,
-          cell.flags,
-          cell.fgRgb,
-          cell.bgRgb,
-        );
-        const cls = col === cursorCol ? "term-block term-cursor" : "term-block";
-        const bg = getBlockBackground(cp, colors.fg, colors.bg);
-        const dim = cell.flags & FLAG_DIM ? "opacity:0.5;" : "";
-        html += `<span class="${cls}" style="background:${bg};${dim}"></span>`;
-
-        runStyle = "";
-        runText = "";
-        runStart = col + 1;
-      } else {
-        const ch = inBounds && cp >= 32 ? String.fromCodePoint(cp) : " ";
-        const style = inBounds
-          ? buildCellStyle(cell.fg, cell.bg, cell.flags, cell.fgRgb, cell.bgRgb)
-          : "";
-
-        if (style !== runStyle) {
-          flushRun(col);
-          runStyle = style;
-          runText = ch;
-          runStart = col;
-        } else {
-          runText += ch;
-        }
-      }
-    }
-    flushRun(this.cols);
-
-    rowEl.innerHTML = html;
-
-    let bgCss = "";
-    if (lineLen >= this.cols && this.cols > 0) {
-      const lastCell = getCell(this.cols - 1);
-      let bgIdx = lastCell.bg;
-      let bgR = lastCell.bgRgb;
-      if (lastCell.flags & FLAG_REVERSE) {
-        bgIdx = lastCell.fg;
-        bgR = lastCell.fgRgb;
-        if (bgR === undefined && bgIdx === DEFAULT_COLOR) bgIdx = 7;
-      }
-      bgCss = cellBgCSS(bgIdx, bgR) || "";
-    }
+    const bgCss = paintRowContent(rowEl, getCell, lineLen, cursorCol, this.cols);
     const boxShadow = bgCss ? `0 1px 0 ${bgCss}` : "";
     if (rowIndex >= 0) {
       if (bgCss !== (this.prevRowBg[rowIndex] ?? "")) {
